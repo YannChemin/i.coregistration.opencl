@@ -3,9 +3,7 @@
  * MODULE:       i.coregistration.opencl
  * AUTHOR(S):    Yann Chemin <dr.yann.chemin gmail.com>
  * PURPOSE:      Robust estimation over control points: per tile and
- *               over the region, in map coordinates, over the
- *               library's estimator (libmatchcl: the same models.c,
- *               robust.c and maxflow.c the addon ran before).
+ *               over the region, in map coordinates.
  *
  * SPDX-License-Identifier: Unlicense
  *
@@ -14,7 +12,6 @@
 #include <math.h>
 
 #include <grass/gis.h>
-#include <matchcl.h>
 
 #include "estimate.h"
 
@@ -27,91 +24,76 @@ static void map_coords(const struct gcp *g, const struct Cell_head *w,
     p[3] = w->north - (g->yr + 0.5) * w->ns_res;
 }
 
-int estimate_points(struct gcp *v, int n, const struct fit_config *cfg,
+int estimate_points(struct gcp *v, int n, const struct robust_config *cfg,
                     const struct Cell_head *win, int only_inliers,
-                    double *rms, double *loo_rms)
+                    struct model *out)
 {
-    struct matchcl_estimate_options eopt;
-    struct matchcl_estimate *est = NULL;
-    double *pts = NULL, *cost = NULL;
-    char err[512];
-    int *idx = NULL;
-    int i, k = 0, ok;
+    double *pts = G_malloc(4 * (size_t)(n + 1) * sizeof(double));
+    double *res = G_malloc((n + 1) * sizeof(double));
+    double *w = G_malloc((n + 1) * sizeof(double));
+    float *cost = G_malloc((n + 1) * sizeof(float));
+    unsigned char *in = G_malloc(n + 1);
+    int *idx = G_malloc((n + 1) * sizeof(int));
+    struct robust_result r;
+    int i, k = 0;
 
-    if (n > 0) {
-        pts = G_malloc(4 * (size_t)n * sizeof(double));
-        cost = G_malloc((size_t)n * sizeof(float));
-        idx = G_malloc((size_t)n * sizeof(int));
-        for (i = 0; i < n; i++)
-            if (!only_inliers || v[i].inlier) {
-                map_coords(&v[i], win, pts + 4 * (size_t)k);
-                cost[k] = v[i].dist;
-                idx[k++] = i;
-            }
-    }
-    matchcl_estimate_options_default(&eopt);
-    eopt.model = cfg->model;
-    eopt.method = cfg->method;
-    eopt.threshold = cfg->threshold;
-    eopt.spacing = cfg->spacing;
-    eopt.gc_radius = cfg->gc_radius;
-    if (matchcl_estimate(pts, k, cost, &eopt, &est, err, sizeof(err)) !=
-        MATCHCL_OK)
-        G_fatal_error(_("Estimation of the control points failed: %s"), err);
-
+    for (i = 0; i < n; i++)
+        if (!only_inliers || v[i].inlier) {
+            map_coords(&v[i], win, pts + 4 * (size_t)k);
+            cost[k] = v[i].dist;
+            idx[k++] = i;
+        }
+    robust_fit(pts, k, cost, cfg, &r, res, w, in);
     for (i = 0; i < k; i++) {
         struct gcp *g = &v[idx[i]];
 
-        g->inlier = est->ok && est->inlier[i];
-        g->weight = est->ok ? est->weight[i] : 0;
+        g->inlier = r.ok && in[i];
+        g->weight = r.ok ? w[i] : 0;
     }
     for (i = 0; i < n; i++) {
-        double p[4], X, Y;
+        double p[4];
 
-        if (!est->ok) {
+        if (!r.ok) {
             v[i].residual = NAN;
             continue;
         }
         map_coords(&v[i], win, p);
-        if (matchcl_model_apply(&est->model, p[0], p[1], &X, &Y) !=
-            MATCHCL_OK) {
-            v[i].residual = NAN;
-            continue;
-        }
-        v[i].residual =
-            sqrt((X - p[0]) * (X - p[0]) + (Y - p[1]) * (Y - p[1]));
+        v[i].residual = sqrt(model_sqres(&r.model, p));
         if (only_inliers && !v[i].inlier)
             v[i].weight = 0;
     }
-    ok = est->ok;
-    if (rms) {
-        double s = 0;
-        int m = 0;
-
-        for (i = 0; i < n; i++)
-            if (v[i].inlier && isfinite(v[i].residual)) {
-                s += v[i].residual * v[i].residual;
-                m++;
-            }
-        *rms = m ? sqrt(s / m) : NAN;
-    }
-    if (loo_rms) {
-        double s = 0;
-        int m = 0;
-
-        *loo_rms = NAN;
-        if (est->loo)
-            for (i = 0; i < n; i++)
-                if (isfinite(est->loo[i])) {
-                    s += est->loo[i] * est->loo[i];
-                    m++;
-                }
-        if (m)
-            *loo_rms = sqrt(s / m);
-    }
-    matchcl_estimate_free(est);
+    if (r.ok && out)
+        *out = r.model;
     G_free(pts);
+    G_free(res);
+    G_free(w);
     G_free(cost);
+    G_free(in);
     G_free(idx);
-    return ok;
+    return r.ok;
+}
+
+void estimate_rms(const struct gcp *v, int n, enum model_type t,
+                  const struct Cell_head *win, double *rms, double *loo_rms)
+{
+    double *pts = G_malloc(4 * (size_t)(n + 1) * sizeof(double));
+    double *loo = G_malloc((n + 1) * sizeof(double));
+    double s = 0;
+    int i, k = 0;
+
+    for (i = 0; i < n; i++)
+        if (v[i].inlier && isfinite(v[i].residual)) {
+            map_coords(&v[i], win, pts + 4 * (size_t)k++);
+            s += v[i].residual * v[i].residual;
+        }
+    *rms = k ? sqrt(s / k) : NAN;
+    *loo_rms = NAN;
+    if (k && model_loo(t, pts, NULL, k, NULL, loo)) {
+        s = 0;
+        for (i = 0; i < k; i++)
+            s += loo[i] * loo[i];
+        *loo_rms = sqrt(s / k);
+    }
+    G_free(pts);
+    G_free(loo);
 }
