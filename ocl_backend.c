@@ -10,6 +10,7 @@
  *****************************************************************************/
 
 #include <ctype.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -99,6 +100,51 @@ static int contains_nocase(const char *hay, const char *needle)
     return n == 0;
 }
 
+/* A --platform string is a case-insensitive substring of a platform's
+ * name or of its vendor. The vendor side is what makes the documented
+ * "PoCL" example work: the PoCL runtime names itself "Portable
+ * Computing Language", but its vendor is "The pocl project". */
+static int platform_matches(const char *name, const char *vendor,
+                            const char *opt)
+{
+    return contains_nocase(name, opt) || contains_nocase(vendor, opt);
+}
+
+int ocl_parse_profile(const char *name)
+{
+    static const struct {
+        const char *name;
+        int arch;
+    } map[] = {
+        {"cpu", OCL_ARCH_CPU},
+        {"igpu", OCL_ARCH_IGPU},
+        {"dgpu", OCL_ARCH_DGPU},
+        {"egpu", OCL_ARCH_EGPU},
+    };
+    size_t i;
+
+    if (!name || !*name || strcmp(name, "auto") == 0)
+        return -1;
+    for (i = 0; sizeof(map) / sizeof(map[0]), i < sizeof(map) / sizeof(map[0]);
+         i++)
+        if (strcmp(name, map[i].name) == 0)
+            return map[i].arch;
+    G_fatal_error(_("Invalid profile option <%s> (auto, cpu, igpu, dgpu, "
+                    "egpu)"),
+                  name);
+    return -1; /* not reached */
+}
+
+int ocl_parse_precision(const char *name)
+{
+    if (!name || !*name || strcmp(name, "fp32") == 0)
+        return 0;
+    if (strcmp(name, "fp16") == 0)
+        return 1;
+    G_fatal_error(_("Invalid precision option <%s> (fp32, fp16)"), name);
+    return 0; /* not reached */
+}
+
 struct candidate {
     cl_platform_id platform;
     cl_device_id device;
@@ -112,7 +158,7 @@ static int list_devices(cl_device_type type, const char *platform_opt,
     cl_platform_id platforms[16];
     cl_device_id devices[8];
     cl_uint np, nd, p, d;
-    char pname[256];
+    char pname[256], pvendor[256];
     int k;
 
     if (clGetPlatformIDs(16, platforms, &np) != CL_SUCCESS)
@@ -120,7 +166,9 @@ static int list_devices(cl_device_type type, const char *platform_opt,
     for (p = 0; p < np; p++) {
         clGetPlatformInfo(platforms[p], CL_PLATFORM_NAME, sizeof(pname), pname,
                           NULL);
-        if (platform_opt && !contains_nocase(pname, platform_opt))
+        clGetPlatformInfo(platforms[p], CL_PLATFORM_VENDOR, sizeof(pvendor),
+                          pvendor, NULL);
+        if (platform_opt && !platform_matches(pname, pvendor, platform_opt))
             continue;
         if (clGetDeviceIDs(platforms[p], type, 8, devices, &nd) != CL_SUCCESS)
             continue;
@@ -137,15 +185,113 @@ static int list_devices(cl_device_type type, const char *platform_opt,
     return n;
 }
 
+#ifndef CL_DEVICE_PCI_BUS_INFO_KHR
+#define CL_DEVICE_PCI_BUS_INFO_KHR 0x410F
+#endif
+#ifndef CL_DEVICE_PREFERRED_WORK_GROUP_SIZE_MULTIPLE
+#define CL_DEVICE_PREFERRED_WORK_GROUP_SIZE_MULTIPLE 0x1067
+#endif
+#ifndef CL_DEVICE_PCI_BUS_ID_NV
+#define CL_DEVICE_PCI_BUS_ID_NV 0x4008
+#define CL_DEVICE_PCI_SLOT_ID_NV 0x4009
+#endif
+
+/* Non-zero when Linux marks the device's PCI function as removable
+ * (Thunderbolt / USB4 eGPU). The PCI address comes from
+ * cl_khr_pci_bus_info, or from the NVIDIA query; 0 when unknown. */
+static int pci_removable(cl_device_id device)
+{
+    struct {
+        cl_uint domain, bus, device, function;
+    } pci;
+    char path[96], buf[32];
+    cl_uint nv_bus, nv_slot;
+    FILE *f;
+    int r = 0;
+
+    if (clGetDeviceInfo(device, CL_DEVICE_PCI_BUS_INFO_KHR, sizeof(pci), &pci,
+                        NULL) != CL_SUCCESS) {
+        if (clGetDeviceInfo(device, CL_DEVICE_PCI_BUS_ID_NV, sizeof(nv_bus),
+                            &nv_bus, NULL) != CL_SUCCESS ||
+            clGetDeviceInfo(device, CL_DEVICE_PCI_SLOT_ID_NV, sizeof(nv_slot),
+                            &nv_slot, NULL) != CL_SUCCESS)
+            return 0;
+        pci.domain = 0;
+        pci.bus = nv_bus;
+        pci.device = nv_slot >> 3;
+        pci.function = nv_slot & 7;
+    }
+    snprintf(path, sizeof(path),
+             "/sys/bus/pci/devices/%04x:%02x:%02x.%x/removable", pci.domain,
+             pci.bus, pci.device, pci.function);
+    f = fopen(path, "r");
+    if (!f)
+        return 0;
+    if (fgets(buf, sizeof(buf), f))
+        r = strncmp(buf, "removable", 9) == 0;
+    fclose(f);
+    return r;
+}
+
+/* Profile detected from the device properties, with the reason. */
+static int ocl_detect_arch(cl_device_id dev, const char **why)
+{
+    cl_device_type type = 0;
+    cl_bool unified = CL_FALSE;
+
+    clGetDeviceInfo(dev, CL_DEVICE_TYPE, sizeof(type), &type, NULL);
+    clGetDeviceInfo(dev, CL_DEVICE_HOST_UNIFIED_MEMORY, sizeof(unified),
+                    &unified, NULL);
+    if (!(type & CL_DEVICE_TYPE_GPU)) {
+        *why = _("CPU device");
+        return OCL_ARCH_CPU;
+    }
+    if (unified == CL_TRUE) {
+        *why = _("GPU sharing host memory");
+        return OCL_ARCH_IGPU;
+    }
+    if (pci_removable(dev)) {
+        *why = _("GPU on a removable PCI link (Thunderbolt/USB4)");
+        return OCL_ARCH_EGPU;
+    }
+    *why = _("GPU with its own memory");
+    return OCL_ARCH_DGPU;
+}
+
+const char *ocl_arch_name(int arch)
+{
+    static const char *names[] = {"cpu", "igpu", "dgpu", "egpu"};
+
+    return arch >= 0 && arch <= OCL_ARCH_EGPU ? names[arch] : "?";
+}
+
+/* Fetch the build log of a program into a G_malloc'ed string. */
+static char *build_log(cl_program program, cl_device_id device)
+{
+    size_t loglen = 0;
+    char *log;
+
+    clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, 0, NULL,
+                          &loglen);
+    log = G_malloc(loglen + 1);
+    clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, loglen, log,
+                          NULL);
+    log[loglen] = '\0';
+    return log;
+}
+
 /* Set up context, queue and program on one device. Returns 0 and fills
- * log (if not NULL) when the kernels do not build there. */
+ * log (if not NULL) when the kernels do not build there, or when
+ * fp16w is set and the half-precision GEMM program does not build
+ * (precision=fp16 then cannot run: no silent fallback). */
 static int try_device(struct ocl_backend *ocl, const struct candidate *c,
                       char **log)
 {
     size_t len[NSOURCES], i;
-    char version[128];
+    char version[128], opts_h[192], exts[4096];
     const char *opts;
     cl_device_type type;
+    cl_bool unified = CL_FALSE;
     cl_int err;
 
     ocl->platform = c->platform;
@@ -158,8 +304,24 @@ static int try_device(struct ocl_backend *ocl, const struct candidate *c,
                     &ocl->max_alloc, NULL);
     clGetDeviceInfo(c->device, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(cl_ulong),
                     &ocl->global_mem, NULL);
+    clGetDeviceInfo(c->device, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(cl_ulong),
+                    &ocl->local_mem, NULL);
+    clGetDeviceInfo(c->device, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(cl_uint),
+                    &ocl->compute_units, NULL);
+    /* Not defined for CL_TARGET_OPENCL_VERSION 120 (it is an OpenCL
+     * 3.0 query); the value stays 0 where the driver refuses it. */
+    clGetDeviceInfo(c->device, CL_DEVICE_PREFERRED_WORK_GROUP_SIZE_MULTIPLE,
+                    sizeof(size_t), &ocl->wg_multiple, NULL);
     clGetDeviceInfo(c->device, CL_DEVICE_TYPE, sizeof(type), &type, NULL);
     ocl->is_gpu = (type & CL_DEVICE_TYPE_GPU) != 0;
+    clGetDeviceInfo(c->device, CL_DEVICE_HOST_UNIFIED_MEMORY, sizeof(unified),
+                    &unified, NULL);
+    ocl->unified = unified == CL_TRUE;
+    exts[0] = '\0';
+    clGetDeviceInfo(c->device, CL_DEVICE_EXTENSIONS, sizeof(exts), exts, NULL);
+    ocl->ext_fp16 = contains_nocase(exts, "cl_khr_fp16");
+    ocl->ext_fp64 = contains_nocase(exts, "cl_khr_fp64");
+    ocl->ext_subgroups = contains_nocase(exts, "cl_khr_subgroups");
 
     /* The kernels are OpenCL C 1.1; request 1.2 where available. */
     version[0] = '\0';
@@ -185,19 +347,36 @@ static int try_device(struct ocl_backend *ocl, const struct candidate *c,
     ocl_check(err, "clCreateProgramWithSource");
 
     err = clBuildProgram(ocl->program, 1, &c->device, opts, NULL, NULL);
-    if (err == CL_SUCCESS)
-        return 1;
+    if (err != CL_SUCCESS)
+        goto failed;
+    if (ocl->fp16w) {
+        /* Second program: only the GEMM kernels, operand B in half
+         * (precision=fp16). vload_half is core OpenCL; the arithmetic
+         * stays float. */
+        size_t len0 = strlen(kernel_sources[0]);
+        const char *src_h = kernel_sources[0];
 
-    if (log) {
-        size_t loglen = 0;
-
-        clGetProgramBuildInfo(ocl->program, c->device, CL_PROGRAM_BUILD_LOG, 0,
-                              NULL, &loglen);
-        *log = G_malloc(loglen + 1);
-        clGetProgramBuildInfo(ocl->program, c->device, CL_PROGRAM_BUILD_LOG,
-                              loglen, *log, NULL);
-        (*log)[loglen] = '\0';
+        snprintf(opts_h, sizeof(opts_h), "%s -DMC_BHALF -DMC_GEMM_ONLY", opts);
+        ocl->program_h =
+            clCreateProgramWithSource(ocl->context, 1, &src_h, &len0, &err);
+        ocl_check(err, "clCreateProgramWithSource (fp16)");
+        err = clBuildProgram(ocl->program_h, 1, &c->device, opts_h, NULL, NULL);
+        if (err != CL_SUCCESS) {
+            if (log) {
+                G_free(*log);
+                *log = build_log(ocl->program_h, c->device);
+            }
+            goto failed_h;
+        }
     }
+    return 1;
+
+failed_h:
+    clReleaseProgram(ocl->program_h);
+    ocl->program_h = NULL;
+failed:
+    if (log && !*log)
+        *log = build_log(ocl->program, c->device);
     clReleaseProgram(ocl->program);
     clReleaseCommandQueue(ocl->queue);
     clReleaseContext(ocl->context);
@@ -207,16 +386,31 @@ static int try_device(struct ocl_backend *ocl, const struct candidate *c,
     return 0;
 }
 
-void ocl_init(struct ocl_backend *ocl, const char *device_opt,
-              const char *platform_opt)
+void ocl_init(struct ocl_backend *ocl, const struct ocl_opts *opts)
 {
     struct candidate cand[32];
+    const char *device_opt = opts && opts->device ? opts->device : "auto";
+    const char *platform_opt = opts ? opts->platform : NULL;
+    const char *profile_opt = opts ? opts->profile : NULL;
     char *log = NULL;
-    int n = 0, i;
+    const char *why;
+    int n = 0, i, forced, detected;
 
     memset(ocl, 0, sizeof(*ocl));
     if (platform_opt && !*platform_opt)
         platform_opt = NULL;
+    ocl->fp16w = opts ? opts->fp16w : 0;
+
+    /* profile= option, then $I_COREGISTRATION_OPENCL_PROFILE (only when
+     * no option is given: an explicit "auto" means detect), then
+     * detection. */
+    forced = ocl_parse_profile(profile_opt);
+    if (forced < 0 && (!profile_opt || !*profile_opt)) {
+        const char *env = getenv("I_COREGISTRATION_OPENCL_PROFILE");
+
+        if (env && *env && strcmp(env, "auto") != 0)
+            forced = ocl_parse_profile(env);
+    }
 
     if (!device_opt || strcmp(device_opt, "auto") == 0) {
         n = list_devices(CL_DEVICE_TYPE_GPU, platform_opt, cand, n, 32);
@@ -238,7 +432,9 @@ void ocl_init(struct ocl_backend *ocl, const char *device_opt,
 
     /* The same GPU can be exposed by several platforms (e.g. Mesa Clover
      * and rusticl) of which only some compile the kernels: take the
-     * first one that does. */
+     * first one that does. With precision=fp16 the half-precision GEMM
+     * program must build too; a device that cannot is skipped, and
+     * failing everywhere is loud, never a silent fp32 fallback. */
     for (i = 0; i < n; i++) {
         G_free(log);
         log = NULL;
@@ -250,19 +446,56 @@ void ocl_init(struct ocl_backend *ocl, const char *device_opt,
         G_debug(1, "build log:\n%s", log);
     }
     if (i == n)
-        G_fatal_error(_("OpenCL: kernel build failed on every candidate "
+        G_fatal_error(_("OpenCL: kernel build%s failed on every candidate "
                         "device; last build log:\n%s"),
+                      ocl->fp16w ? " (or the fp16 GEMM program)" : "",
                       log ? log : "");
     G_free(log);
 
-    G_message(_("OpenCL device: %s [%s], %lu MiB, max buffer %lu MiB"),
+    G_message(_("OpenCL device: %s [%s], %lu MiB, max buffer %lu MiB, "
+                 "%lu KiB local, %u compute units%s%s%s"),
               ocl->device_name, ocl->platform_name,
               (unsigned long)(ocl->global_mem >> 20),
-              (unsigned long)(ocl->max_alloc >> 20));
+              (unsigned long)(ocl->max_alloc >> 20),
+              (unsigned long)(ocl->local_mem >> 10), ocl->compute_units,
+              ocl->unified ? _(", unified memory") : "",
+              ocl->ext_fp16 ? _(", fp16") : "",
+              ocl->ext_fp64 ? _(", fp64") : "");
+
+    detected = ocl_detect_arch(ocl->device, &why);
+    if (forced >= 0) {
+        const char *det_why;
+        int det = ocl_detect_arch(ocl->device, &det_why);
+
+        ocl->arch = forced;
+        why = _("forced");
+        if (det != forced)
+            G_message(_("OpenCL: profile %s forced on a device detected as "
+                        "%s (%s)"),
+                      ocl_arch_name(forced), ocl_arch_name(det), det_why);
+    }
+    else
+        ocl->arch = detected;
+    snprintf(ocl->arch_why, sizeof(ocl->arch_why), "%s", why);
+    if (ocl->arch == OCL_ARCH_CPU && ocl->is_gpu)
+        G_warning(_("OpenCL: profile cpu on GPU <%s>: CPU kernels and "
+                    "host-allocated buffers will be slow there"),
+                  ocl->device_name);
+    G_message(_("OpenCL profile: %s (%s), weights in %s"),
+              ocl_arch_name(ocl->arch), why, ocl->fp16w ? "fp16" : "fp32");
 }
 
 void ocl_free(struct ocl_backend *ocl)
 {
+    if (ocl->staging) {
+        if (ocl->staging_ptr)
+            clEnqueueUnmapMemObject(ocl->queue, ocl->staging, ocl->staging_ptr,
+                                    0, NULL, NULL);
+        clFinish(ocl->queue);
+        clReleaseMemObject(ocl->staging);
+    }
+    if (ocl->program_h)
+        clReleaseProgram(ocl->program_h);
     if (ocl->program)
         clReleaseProgram(ocl->program);
     if (ocl->queue)
@@ -285,7 +518,14 @@ cl_mem ocl_alloc(struct ocl_backend *ocl, size_t n, const char *what)
                         "batch= or tile_size=)"),
                       what, (unsigned long)(n >> 20),
                       (unsigned long)(ocl->max_alloc >> 20));
-    m = clCreateBuffer(ocl->context, CL_MEM_READ_WRITE, n, NULL, &err);
+    /* A CPU device gets buffers in host memory. On an integrated GPU the
+     * driver places them: host-allocated buffers made Intel's kernels
+     * about 15 % slower; transfers are mapped instead (ocl_write). */
+    m = clCreateBuffer(
+        ocl->context,
+        CL_MEM_READ_WRITE |
+            (ocl->arch == OCL_ARCH_CPU ? CL_MEM_ALLOC_HOST_PTR : 0),
+        n, NULL, &err);
     if (err != CL_SUCCESS)
         G_fatal_error(_("OpenCL: allocating %lu MiB for <%s> failed: %s"),
                       (unsigned long)(n >> 20), what, ocl_errstr(err));
@@ -301,9 +541,54 @@ cl_mem ocl_upload(struct ocl_backend *ocl, const void *src, size_t n,
     return m;
 }
 
+/* Transfers of at least this size go through the pinned staging buffer
+ * on an eGPU. */
+#define STAGING_MIN (64 << 10)
+
+/* Pinned host buffer of at least n bytes, kept mapped (egpu). */
+static void *staging(struct ocl_backend *ocl, size_t n)
+{
+    cl_int err;
+
+    if (n <= ocl->staging_size)
+        return ocl->staging_ptr;
+    if (ocl->staging) {
+        clEnqueueUnmapMemObject(ocl->queue, ocl->staging, ocl->staging_ptr, 0,
+                                NULL, NULL);
+        clFinish(ocl->queue);
+        clReleaseMemObject(ocl->staging);
+    }
+    ocl->staging = clCreateBuffer(
+        ocl->context, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, n, NULL, &err);
+    ocl_check(err, "clCreateBuffer (staging)");
+    ocl->staging_ptr = clEnqueueMapBuffer(ocl->queue, ocl->staging, CL_TRUE,
+                                          CL_MAP_READ | CL_MAP_WRITE, 0, n, 0,
+                                          NULL, NULL, &err);
+    ocl_check(err, "clEnqueueMapBuffer (staging)");
+    ocl->staging_size = n;
+    return ocl->staging_ptr;
+}
+
 void ocl_write(struct ocl_backend *ocl, cl_mem dst, size_t off, const void *src,
                size_t n)
 {
+    cl_int err;
+    void *p;
+
+    if (ocl->arch == OCL_ARCH_CPU || ocl->arch == OCL_ARCH_IGPU) {
+        p = clEnqueueMapBuffer(ocl->queue, dst, CL_TRUE, CL_MAP_WRITE, off, n,
+                               0, NULL, NULL, &err);
+        ocl_check(err, "clEnqueueMapBuffer");
+        memcpy(p, src, n);
+        ocl_check(clEnqueueUnmapMemObject(ocl->queue, dst, p, 0, NULL, NULL),
+                  "clEnqueueUnmapMemObject");
+        return;
+    }
+    if (ocl->arch == OCL_ARCH_EGPU && n >= STAGING_MIN) {
+        p = staging(ocl, n);
+        memcpy(p, src, n);
+        src = p;
+    }
     ocl_check(clEnqueueWriteBuffer(ocl->queue, dst, CL_TRUE, off, n, src, 0,
                                    NULL, NULL),
               "clEnqueueWriteBuffer");
@@ -312,9 +597,168 @@ void ocl_write(struct ocl_backend *ocl, cl_mem dst, size_t off, const void *src,
 void ocl_read(struct ocl_backend *ocl, cl_mem src, size_t off, void *dst,
               size_t n)
 {
+    cl_int err;
+    void *p;
+
+    if (ocl->arch == OCL_ARCH_CPU || ocl->arch == OCL_ARCH_IGPU) {
+        p = clEnqueueMapBuffer(ocl->queue, src, CL_TRUE, CL_MAP_READ, off, n, 0,
+                               NULL, NULL, &err);
+        ocl_check(err, "clEnqueueMapBuffer");
+        memcpy(dst, p, n);
+        ocl_check(clEnqueueUnmapMemObject(ocl->queue, src, p, 0, NULL, NULL),
+                  "clEnqueueUnmapMemObject");
+        return;
+    }
+    if (ocl->arch == OCL_ARCH_EGPU && n >= STAGING_MIN) {
+        p = staging(ocl, n);
+        ocl_check(clEnqueueReadBuffer(ocl->queue, src, CL_TRUE, off, n, p, 0,
+                                      NULL, NULL),
+                  "clEnqueueReadBuffer");
+        memcpy(dst, p, n);
+        return;
+    }
     ocl_check(clEnqueueReadBuffer(ocl->queue, src, CL_TRUE, off, n, dst, 0,
                                   NULL, NULL),
               "clEnqueueReadBuffer");
+}
+
+/* Half-precision weights: IEEE binary16, round to nearest even. */
+uint16_t ocl_f32_to_f16(float f)
+{
+    uint32_t x, sign, mant;
+    int exp;
+
+    memcpy(&x, &f, 4);
+    sign = (x >> 16) & 0x8000;
+    exp = (int)((x >> 23) & 0xff) - 127 + 15;
+    mant = x & 0x7fffff;
+    if (((x >> 23) & 0xff) == 0xff) /* Inf or NaN. */
+        return (uint16_t)(sign | 0x7c00 | (mant ? 0x200 : 0));
+    if (exp >= 31) /* Overflow to infinity. */
+        return (uint16_t)(sign | 0x7c00);
+    if (exp <= 0) { /* Subnormal half, or zero. */
+        uint32_t m, shift, halfway, rem, r;
+
+        if (exp < -10)
+            return (uint16_t)sign;
+        m = mant | 0x800000;
+        shift = (uint32_t)(14 - exp);
+        r = m >> shift;
+        rem = m & ((1u << shift) - 1);
+        halfway = 1u << (shift - 1);
+        if (rem > halfway || (rem == halfway && (r & 1)))
+            r++;
+        return (uint16_t)(sign | r);
+    }
+    {
+        uint32_t r = ((uint32_t)exp << 10) | (mant >> 13);
+        uint32_t rest = mant & 0x1fff;
+
+        /* Round to nearest, ties to even (a carry into the exponent is
+         * the correct result, up to infinity). */
+        if (rest > 0x1000 || (rest == 0x1000 && (r & 1)))
+            r++;
+        return (uint16_t)(sign | r);
+    }
+}
+
+float ocl_f16_to_f32(uint16_t h)
+{
+    uint32_t sign = (uint32_t)(h & 0x8000) << 16;
+    int exp = (h >> 10) & 0x1f;
+    uint32_t mant = h & 0x3ff;
+    uint32_t x;
+    float f;
+
+    if (exp == 0x1f) { /* Inf or NaN. */
+        x = sign | 0x7f800000u | (mant << 13);
+        memcpy(&f, &x, 4);
+        return f;
+    }
+    if (exp == 0) {
+        if (mant == 0) {
+            memcpy(&f, &sign, 4);
+            return f;
+        }
+        /* Subnormal (mant x 2^-24): shift the highest set bit up to the
+         * implicit-one position (bit 10), decrementing the exponent by
+         * the same amount. exp starts at 113 = 127 - 14, the biased
+         * exponent of the smallest normal half. */
+        exp = 127 - 15 + 1;
+        while (!(mant & 0x400)) {
+            mant <<= 1;
+            exp--;
+        }
+        mant &= 0x3ff;
+    }
+    else
+        exp += 127 - 15;
+    x = sign | ((uint32_t)exp << 23) | (mant << 13);
+    memcpy(&f, &x, 4);
+    return f;
+}
+
+/* Registries of half-precision buffers and of the kernels allowed to
+ * read them (a handful of kernels, a few hundred weight buffers). */
+static cl_mem *half_bufs;
+static int n_half_bufs, cap_half_bufs;
+static cl_kernel half_kernels[16];
+static int n_half_kernels;
+
+cl_mem ocl_upload_weight(struct ocl_backend *ocl, const float *src,
+                         size_t count, const char *what)
+{
+    uint16_t *h;
+    cl_mem m;
+    size_t i;
+
+    if (!ocl->fp16w)
+        return ocl_upload(ocl, src, count * sizeof(float), what);
+    h = G_malloc(count * sizeof(uint16_t));
+    for (i = 0; i < count; i++)
+        h[i] = ocl_f32_to_f16(src[i]);
+    m = ocl_upload(ocl, h, count * sizeof(uint16_t), what);
+    G_free(h);
+    if (n_half_bufs == cap_half_bufs) {
+        cap_half_bufs = cap_half_bufs ? 2 * cap_half_bufs : 256;
+        half_bufs = G_realloc(half_bufs, cap_half_bufs * sizeof(cl_mem));
+    }
+    half_bufs[n_half_bufs++] = m;
+    return m;
+}
+
+int ocl_is_half(cl_mem m)
+{
+    int i;
+
+    for (i = 0; m && i < n_half_bufs; i++)
+        if (half_bufs[i] == m)
+            return 1;
+    return 0;
+}
+
+void ocl_allow_half(cl_kernel k)
+{
+    if (n_half_kernels < 16)
+        half_kernels[n_half_kernels++] = k;
+}
+
+void ocl_setarg(cl_kernel k, cl_uint index, size_t size, const void *value,
+                const char *what)
+{
+    if (n_half_bufs && size == sizeof(cl_mem) &&
+        ocl_is_half(*(cl_mem *)value)) {
+        int j;
+
+        for (j = 0; j < n_half_kernels && half_kernels[j] != k; j++)
+            ;
+        if (j == n_half_kernels)
+            G_fatal_error(_("OpenCL: internal error: half-precision weights "
+                            "passed to a float kernel (%s, argument %u); "
+                            "use precision=fp32"),
+                          what, index);
+    }
+    ocl_check(clSetKernelArg(k, index, size, value), what);
 }
 
 cl_kernel ocl_kernel(struct ocl_backend *ocl, const char *name)
@@ -328,9 +772,35 @@ cl_kernel ocl_kernel(struct ocl_backend *ocl, const char *name)
     return k;
 }
 
+cl_kernel ocl_kernel_h(struct ocl_backend *ocl, const char *name)
+{
+    cl_int err;
+    cl_kernel k;
+
+    if (!ocl->program_h)
+        G_fatal_error(_("OpenCL: kernel <%s> requested from the fp16 GEMM "
+                        "program, but precision=fp32"),
+                      name);
+    k = clCreateKernel(ocl->program_h, name, &err);
+    if (err != CL_SUCCESS)
+        G_fatal_error(_("OpenCL: fp16 kernel <%s> not found: %s"), name,
+                      ocl_errstr(err));
+    return k;
+}
+
 void ocl_release(cl_mem *m)
 {
+    int i;
+
     if (*m) {
+        /* Forget the buffer in the half-precision registry: a later
+         * allocation may reuse its address, and ocl_is_half compares
+         * addresses. */
+        for (i = 0; i < n_half_bufs; i++)
+            if (half_bufs[i] == *m) {
+                half_bufs[i] = half_bufs[--n_half_bufs];
+                break;
+            }
         clReleaseMemObject(*m);
         *m = NULL;
     }

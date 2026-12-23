@@ -114,9 +114,9 @@ void disk_alloc(struct disk_model *m, int H, int W, int nmax)
 }
 
 static void run(struct disk_model *m, cl_kernel k, int dims, const size_t *g,
-                const size_t *l, const char *what)
+                const size_t *l, const char *what, double bytes, double flops)
 {
-    ops_run(m->ocl, k, dims, g, l, what);
+    ops_run(m->ocl, k, dims, g, l, what, bytes, flops);
 }
 
 /* Instance-norm statistics of a (C, H, W) tensor into m->mean, m->rstd. */
@@ -219,7 +219,8 @@ int disk_detect(struct disk_model *m, const float *img, int H, int W, int h,
         clSetKernelArg(k, 4, sizeof(int), &w);
         clSetKernelArg(k, 5, sizeof(float), &thresh);
         clSetKernelArg(k, 6, sizeof(cl_mem), &m->mask);
-        run(m, k, 2, g, NULL, "nms5x5");
+        /* The 5 x 5 window read (mostly from cache), the mask written. */
+        run(m, k, 2, g, NULL, "nms5x5", 4.0 * 27.0 * h * w, 24.0 * h * w);
     }
     ocl_read(m->ocl, m->mask, 0, m->maskh, (size_t)h * w);
     ocl_read(m->ocl, m->out, off * sizeof(float), m->heat,
@@ -265,7 +266,10 @@ int disk_detect(struct disk_model *m, const float *img, int H, int W, int h,
         clSetKernelArg(k, 4, sizeof(cl_mem), &m->xy);
         clSetKernelArg(k, 5, sizeof(int), &nk);
         clSetKernelArg(k, 6, sizeof(cl_mem), &m->desc);
-        run(m, k, 1, &g, NULL, "gather_desc");
+        /* Each descriptor read twice (norm, then scale) and written
+         * once. */
+        run(m, k, 1, &g, NULL, "gather_desc", 4.0 * (3.0 * nk * dd + 2 * nk),
+            3.0 * nk * dd);
         ocl_read(m->ocl, m->desc, 0, desc,
                  (size_t)nk * DISK_DESC * sizeof(float));
     }

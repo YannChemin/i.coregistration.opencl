@@ -174,7 +174,7 @@ int main(int argc, char *argv[])
             *tile_size, *tile_overlap, *area_ratio, *search_expansion,
             *ransac_iters, *min_inliers, *min_confidence, *max_shift, *max_sd,
             *max_cycle, *tolerance, *estimator, *tile_model, *model_opt,
-            *threshold, *dense, *device, *platform;
+            *threshold, *dense, *device, *platform, *profile, *precision;
     } opt;
     struct {
         struct Flag *mnn, *raw, *refine, *dry, *offline;
@@ -492,6 +492,28 @@ int main(int argc, char *argv[])
           "rusticl, Portable)");
     opt.platform->guisection = _("OpenCL");
 
+    opt.profile = G_define_option();
+    opt.profile->key = "profile";
+    opt.profile->type = TYPE_STRING;
+    opt.profile->options = "auto,cpu,igpu,dgpu,egpu";
+    opt.profile->answer = "auto";
+    opt.profile->description =
+        _("Device profile: cpu (host-memory device), igpu (shared memory, "
+          "mapped transfers), dgpu (own memory, internal link), egpu (slow "
+          "link, staged transfers); auto lets the runtime take the first "
+          "device whose kernels build, GPUs first");
+    opt.profile->guisection = _("OpenCL");
+
+    opt.precision = G_define_option();
+    opt.precision->key = "precision";
+    opt.precision->type = TYPE_STRING;
+    opt.precision->options = "fp32,fp16";
+    opt.precision->answer = "fp32";
+    opt.precision->description =
+        _("Weight storage: fp16 halves the weight memory and bandwidth, the "
+          "arithmetic stays fp32");
+    opt.precision->guisection = _("OpenCL");
+
     flag.mnn = G_define_flag();
     flag.mnn->key = 'm';
     flag.mnn->description =
@@ -717,7 +739,16 @@ int main(int argc, char *argv[])
                      lo, hi, &ref);
 
     progress_begin(PG_BUILD, 1);
-    ocl_init(&ocl, opt.device->answer, opt.platform->answer);
+    {
+        struct ocl_opts copt;
+
+        memset(&copt, 0, sizeof(copt));
+        copt.device = opt.device->answer;
+        copt.platform = opt.platform->answer;
+        copt.profile = opt.profile->answer;
+        copt.fp16w = ocl_parse_precision(opt.precision->answer);
+        ocl_init(&ocl, &copt);
+    }
     ops_init(&ops, &ocl);
     progress_end();
     pth_open(&pf, ckpt);

@@ -185,3 +185,50 @@ The conversation shared at
 be read from here (the page is rendered by JavaScript). Items 4-8 come
 from the articles in `references/`; anything in that conversation not
 covered here still needs adding (paste or save it into `references/`).
+
+## Adapt the OpenCL code to the device it runs on
+
+Requested 2026-10-26. Bring this code to the device-adaptation rules of
+`~/.claude/CLAUDE.md` ("OpenCL code: adapt to the device it runs on"), as
+done first in `i.sam.opencl`, `i.sam2.opencl` and `i.sam3.opencl`.
+
+- [x] Query the device at start-up (type, `CL_DEVICE_HOST_UNIFIED_MEMORY`,
+      global and max-allocation memory, local memory, compute units,
+      preferred work-group multiple, extensions such as `cl_khr_fp16`,
+      `cl_khr_fp64`, `cl_khr_subgroups`, `cl_khr_pci_bus_info`).
+- [x] Derive a device profile and expose it as an option with automatic
+      detection as default: `profile=auto|cpu|igpu|dgpu|egpu` (GRASS
+      parser option, or the equivalent CLI flag / environment variable).
+      Report the chosen profile and why in a verbose message.
+- [x] Data type option: `precision=` with the types that make sense here
+      (fp32/fp16 storage for weights and activations; int16/uint16 for
+      hyperspectral DN, converted in the kernel; keep fp64 where the
+      numerics need it, and say so in the manual). Validate every reduced
+      precision against the full-precision path. (Here: fp16 storage of
+      the GEMM weight matrices, operand B; the arithmetic stays fp32, as
+      in i.sam3.opencl. The uint16 DN case does not arise: the bands are
+      read as 8-bit RGB.)
+- [x] `igpu`: zero-copy buffers (`CL_MEM_ALLOC_HOST_PTR`, map/unmap
+      instead of write/read copies). (Here: the driver places the
+      buffers and the transfers are mapped — host-allocated buffers made
+      Intel's kernels about 15 % slower, as found in i.sam3.opencl.)
+- [x] `egpu` / remote: keep data resident on the device, pinned staging,
+      overlap transfers with compute (two queues, double-buffered tiles);
+      never stream a large cube through the link per kernel. (Pinned
+      staging for transfers of at least 64 KiB is in; the double-buffered
+      tiles would need an out-of-order queue and an eGPU to time them
+      on, and a tile's image is milliseconds against seconds of
+      matching, so the staging stays synchronous.)
+- [x] `cpu`: kernels without local memory, vectorised along the
+      contiguous axis (PoCL runs GPU-shaped local-memory kernels at about
+      1 % of peak), or a host BLAS on mapped buffers. (The `gemm_cpu_t`
+      and `gemm_cpu_n` kernels, with the full epilogue.)
+- [ ] Kernel fusion of element-wise passes into their producer/consumer.
+      (Not taken up: the matcher kernels are the upstream authors', and
+      the profiling shows no element-wise pass worth fusing.)
+- [x] Profiling switch reporting per-kernel time (wall clock with
+      `clFinish`: event timestamps are wrong on rusticl iris), achieved
+      GB/s and GFLOP/s.
+- [x] A forced profile or precision that cannot run fails loudly; no
+      silent fallback.
+- [x] Manual (`.md` and `.html`) and tests updated for the new options.

@@ -81,6 +81,23 @@ static cl_mem load_dev(struct eloftr_model *m, struct pth_file *pf,
     return b;
 }
 
+/* A GEMM weight matrix (operand B of ops_linear): stored as half with
+ * precision=fp16, else as float by load_dev/upload. */
+static cl_mem load_dev_w(struct eloftr_model *m, struct pth_file *pf,
+                         const char *name, int ndim, const long *shape)
+{
+    float *v = read_host(pf, name, ndim, shape);
+    long n = 1;
+    int d;
+    cl_mem b;
+
+    for (d = 0; d < ndim; d++)
+        n *= shape[d];
+    b = ocl_upload_weight(m->ocl, v, n, name);
+    G_free(v);
+    return b;
+}
+
 /* BatchNorm <prefix>.{weight,bias,running_mean,running_var} of c
  * channels folded into weights w (c x per) and bias b. */
 static void fold(struct pth_file *pf, const char *prefix, int c, long per,
@@ -175,18 +192,22 @@ static void load_attn(struct eloftr_model *m, struct pth_file *pf, int layer,
 #define LD(field, suffix, nd, shape)                                           \
     snprintf(name, sizeof(name), "%s.%s", pre, suffix);                        \
     a->field = load_dev(m, pf, name, nd, shape)
+#define LDW(field, suffix, nd, shape)                                          \
+    snprintf(name, sizeof(name), "%s.%s", pre, suffix);                        \
+    a->field = load_dev_w(m, pf, name, nd, shape)
     LD(q_agg, "aggregation.q_aggregation.weight", 4, qa);
     LD(norm_g, "aggregation.norm.weight", 1, v1);
     LD(norm_b, "aggregation.norm.bias", 1, v1);
-    LD(wq, "attention.q_proj.weight", 2, sq);
-    LD(wk, "attention.k_proj.weight", 2, sq);
-    LD(wv, "attention.v_proj.weight", 2, sq);
-    LD(wo, "attention.o_proj.weight", 2, sq);
-    LD(fc1, "mlp.fc1.weight", 2, s1);
-    LD(fc2, "mlp.fc2.weight", 2, s2);
+    LDW(wq, "attention.q_proj.weight", 2, sq);
+    LDW(wk, "attention.k_proj.weight", 2, sq);
+    LDW(wv, "attention.v_proj.weight", 2, sq);
+    LDW(wo, "attention.o_proj.weight", 2, sq);
+    LDW(fc1, "mlp.fc1.weight", 2, s1);
+    LDW(fc2, "mlp.fc2.weight", 2, s2);
     LD(mlp_g, "mlp.layer_norm.weight", 1, v1);
     LD(mlp_b, "mlp.layer_norm.bias", 1, v1);
 #undef LD
+#undef LDW
 }
 
 static void load_fusion(struct eloftr_model *m, struct pth_file *pf)
@@ -463,9 +484,9 @@ static void transformer(struct eloftr_model *m)
 }
 
 static void run(struct eloftr_model *m, cl_kernel k, int dims, const size_t *g,
-                const size_t *l, const char *what)
+                const size_t *l, const char *what, double bytes, double flops)
 {
-    ops_run(m->ocl, k, dims, g, l, what);
+    ops_run(m->ocl, k, dims, g, l, what, bytes, flops);
 }
 
 /* Coarse dual-softmax matching by blocks of rows, then mutual maxima
@@ -513,14 +534,19 @@ static void coarse_match(struct eloftr_model *m)
                 SETARG(k, 1, cn);
                 SETARG(k, 2, cr0);
                 SETARG(k, 3, m->row_lse);
-                run(m, k, 1, &gr, &lr, "eloftr_row_lse");
+                /* The block read twice (max, then sum), one lse
+                 * written per row. */
+                run(m, k, 1, &gr, &lr, "eloftr_row_lse",
+                    8.0 * rows * n + 4.0 * rows, 6.0 * rows * n);
                 k = m->k_col_lse;
                 SETARG(k, 0, m->s_blk);
                 SETARG(k, 1, cR);
                 SETARG(k, 2, cn);
                 SETARG(k, 3, m->col_m);
                 SETARG(k, 4, m->col_s);
-                run(m, k, 1, &gc, &lc, "eloftr_col_lse");
+                /* The block read twice, cm and cs read and written. */
+                run(m, k, 1, &gc, &lc, "eloftr_col_lse", 8.0 * cR * n + 8.0 * n,
+                    4.0 * cR * n);
             }
             else {
                 k = m->k_conf_row;
@@ -532,7 +558,9 @@ static void coarse_match(struct eloftr_model *m)
                 SETARG(k, 5, m->col_s);
                 SETARG(k, 6, m->row_max);
                 SETARG(k, 7, m->row_arg);
-                run(m, k, 1, &gr, &lr, "eloftr_conf_row");
+                /* The block and cm/cs read, rmax/rarg written. */
+                run(m, k, 1, &gr, &lr, "eloftr_conf_row",
+                    4.0 * (3.0 * rows * n + 2.0 * rows), 8.0 * rows * n);
                 k = m->k_conf_col;
                 SETARG(k, 0, m->s_blk);
                 SETARG(k, 1, cR);
@@ -543,7 +571,10 @@ static void coarse_match(struct eloftr_model *m)
                 SETARG(k, 6, m->col_s);
                 SETARG(k, 7, m->col_max);
                 SETARG(k, 8, m->col_arg);
-                run(m, k, 1, &gc, &lc, "eloftr_conf_col");
+                /* The block, lse, cm and cs read, col_max/col_arg
+                 * written. */
+                run(m, k, 1, &gc, &lc, "eloftr_conf_col",
+                    4.0 * ((double)cR * n + cR + 4 * n), 6.0 * cR * n);
             }
         }
     ocl_read(m->ocl, m->row_max, 0, rmax, n * sizeof(float));
@@ -630,7 +661,12 @@ static void fine_match(struct eloftr_model *m)
     SETARG(k, 5, cM);
     SETARG(k, 6, T);
     SETARG(k, 7, m->m_out);
-    run(m, k, 1, &g, &l, "eloftr_fine");
+    /* The scores cover the 64 x 100 re-scorings of eloftr_fine) and a
+     * float4 is written; the scores cost 2 * 56 * 6400 FLOPs plus the
+     * dual softmax and the 3 x 3 stage (kernel constants FC = 64, FS =
+     * 8, NP = 64, NQ = 100). */
+    run(m, k, 1, &g, &l, "eloftr_fine", 4.0 * m->nm * (164.0 * 64 + 16),
+        7.4e5 * m->nm);
     ocl_read(m->ocl, m->m_out, 0, m->kp, (size_t)m->nm * 4 * sizeof(float));
     G_free(cells);
 }

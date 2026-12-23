@@ -135,3 +135,11 @@ def romav2_dir():
 @pytest.fixture
 def platform():
     return os.environ.get("I_COREGISTRATION_OPENCL_PLATFORM")
+
+
+@pytest.fixture
+def precision():
+    """The precision= the matching tests run with (fp32 by default):
+    set I_COREGISTRATION_OPENCL_PRECISION=fp16 to validate the
+    half-precision weight storage against the same assertions."""
+    return os.environ.get("I_COREGISTRATION_OPENCL_PRECISION", "fp32")

@@ -543,9 +543,35 @@ control points with its median absolute deviation.
 
 **device** selects the first GPU (`gpu`), the first CPU device (`cpu`),
 or the first GPU and else the first CPU (`auto`); **platform** restricts
-the search to platforms whose name contains the given text. A GPU is
-strongly recommended. With Mesa's rusticl, set `RUSTICL_ENABLE` to the
-driver, e.g. `RUSTICL_ENABLE=radeonsi`.
+the search to platforms whose name (or vendor) contains the given text,
+e.g. `rusticl` or `PoCL`. A GPU is strongly recommended. With Mesa's
+rusticl, set `RUSTICL_ENABLE` to the driver, e.g.
+`RUSTICL_ENABLE=radeonsi`.
+
+**profile** picks the device profile, which chooses the buffer strategy
+and the GEMM kernels: `cpu` (host-memory device, e.g. PoCL: buffers in
+host memory, GEMM kernels without local memory), `igpu` (GPU sharing
+host memory: transfers by mapping instead of copying, the driver places
+the buffers), `dgpu` (GPU with its own memory on an internal link),
+`egpu` (GPU behind a slow link, e.g. Thunderbolt: transfers of at least
+64 KiB through a pinned staging buffer). `auto` (the default) detects
+the profile from the device and logs it with its reason; a forced
+profile that cannot run fails loudly, there is no silent fallback.
+`$I_COREGISTRATION_OPENCL_PROFILE` gives the same when the option is
+not set.
+
+**precision** picks how the GEMM weight matrices (operand B of the
+linear layers: RoMa's and DINOv2's and the refiners' attention and MLP
+weights, Efficient LoFTR's and MatchAnything's) are stored: `fp32` (the
+default) or `fp16` (IEEE half, about half the weight memory and
+bandwidth; the arithmetic stays fp32, and the results stay within the
+fp32 tolerances of the tests). A device that cannot build the
+half-precision GEMM program fails loudly rather than falling back.
+
+With `I_COREGISTRATION_OPENCL_PROFILE` set, every kernel launch is
+timed (wall clock around the queue, as the event timestamps are wrong
+on rusticl iris) and reported at the end with its bytes, GB/s and
+GFLOP/s.
 
 ### Performance
 

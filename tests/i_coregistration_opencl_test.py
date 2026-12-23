@@ -128,7 +128,7 @@ def test_rejects_file_that_is_not_a_checkpoint(session, tmp_path):
         )
 
 
-def test_recovers_known_shift(session, checkpoint, platform):
+def test_recovers_known_shift(session, checkpoint, platform, precision):
     """On a texture shifted by (SHIFT_X, SHIFT_Y) cells, the DISK control
     points give that shift, to a fraction of a cell once refined."""
     tools = Tools(session=session)
@@ -140,6 +140,7 @@ def test_recovers_known_shift(session, checkpoint, platform):
         points="gcp",
         tile_size=256,
         platform=platform,
+        precision=precision,
     )
     rows = gs.vector_db_select("gcp", columns="dx,dy,refined", env=session.env)[
         "values"
@@ -165,7 +166,8 @@ def test_recovers_known_shift(session, checkpoint, platform):
 
 
 @pytest.mark.parametrize("flags", ["", "r"])
-def test_eloftr_recovers_known_shift(session, eloftr_weights, platform, flags):
+def test_eloftr_recovers_known_shift(session, eloftr_weights, platform, precision,
+                                     flags):
     """Efficient LoFTR gives the known shift to a fraction of a cell,
     refined (the default) or from its own fine matching alone (-r)."""
     tools = Tools(session=session)
@@ -178,6 +180,7 @@ def test_eloftr_recovers_known_shift(session, eloftr_weights, platform, flags):
         points=points,
         tile_size=256,
         platform=platform,
+        precision=precision,
         flags=flags,
     )
     rows = gs.vector_db_select(points, columns="dx,dy,refined", env=session.env)[
@@ -199,7 +202,7 @@ def test_eloftr_recovers_known_shift(session, eloftr_weights, platform, flags):
     assert close >= 0.9 * len(dx)
 
 
-def test_estimator_rejects_moved_object(session, checkpoint, platform):
+def test_estimator_rejects_moved_object(session, checkpoint, platform, precision):
     """Matches on a patch that moved MOVE cells pass AdaLAM; the robust
     estimation per tile makes them inactive and keeps the ground."""
     tools = Tools(session=session)
@@ -214,6 +217,7 @@ def test_estimator_rejects_moved_object(session, checkpoint, platform):
             points=points,
             tile_size=256,
             platform=platform,
+            precision=precision,
             flags="n",
             **extra,
         )
@@ -241,7 +245,8 @@ def test_estimator_rejects_moved_object(session, checkpoint, platform):
     assert not any(abs(dx - moved_dx) < 1.5 for dx, _ in active)
 
 
-def test_matchanything_recovers_known_shift(session, matchanything_weights, platform):
+def test_matchanything_recovers_known_shift(session, matchanything_weights, platform,
+                                             precision):
     """MatchAnything's weights on the Efficient LoFTR network give the
     known shift to a fraction of a cell."""
     tools = Tools(session=session)
@@ -253,6 +258,7 @@ def test_matchanything_recovers_known_shift(session, matchanything_weights, plat
         points="gcp_ma",
         tile_size=256,
         platform=platform,
+        precision=precision,
     )
     rows = gs.vector_db_select("gcp_ma", columns="dx,dy", env=session.env)["values"]
     assert len(rows) >= 100
@@ -262,7 +268,7 @@ def test_matchanything_recovers_known_shift(session, matchanything_weights, plat
     assert statistics.median(dy) == pytest.approx(-SHIFT_Y, abs=0.1)
 
 
-def test_roma_recovers_known_shift(session, roma_dir, platform):
+def test_roma_recovers_known_shift(session, roma_dir, platform, precision):
     """RoMa (the default matcher): its dense warp, sampled where most
     certain, gives the known shift to a fraction of a cell, never
     refined by correlation; so do its dense rasters, blended over 2 x 2
@@ -277,6 +283,7 @@ def test_roma_recovers_known_shift(session, roma_dir, platform):
         dense="roma",
         tile_size=160,
         platform=platform,
+        precision=precision,
     )
     rows = gs.vector_db_select("gcp_roma", columns="dx,dy,refined", env=session.env)[
         "values"
@@ -312,7 +319,7 @@ def test_roma_recovers_known_shift(session, roma_dir, platform):
 
 
 def test_matchanything_roma_recovers_known_shift(
-    session, matchanything_roma_weights, roma_dir, platform
+    session, matchanything_roma_weights, roma_dir, platform, precision
 ):
     """RoMa with MatchAnything's weights (inputs not normalized) gives the
     known shift to a fraction of a cell, never refined."""
@@ -325,6 +332,7 @@ def test_matchanything_roma_recovers_known_shift(
         points="gcp_ma_roma",
         tile_size=256,
         platform=platform,
+        precision=precision,
     )
     rows = gs.vector_db_select(
         "gcp_ma_roma", columns="dx,dy,refined", env=session.env
@@ -353,7 +361,8 @@ def test_roma_v2ref_offline(session, roma_dir, tmp_path):
     assert not any(tmp_path.iterdir())
 
 
-def test_roma_v2ref_recovers_known_shift(session, roma_dir, romav2_dir, platform):
+def test_roma_v2ref_recovers_known_shift(session, roma_dir, romav2_dir, platform,
+                                          precision):
     """RoMa down to 1/8 then RoMa v2's refiners: the known shift to a
     fraction of a cell, in the control points and the dense rasters."""
     tools = Tools(
@@ -367,6 +376,7 @@ def test_roma_v2ref_recovers_known_shift(session, roma_dir, romav2_dir, platform
         dense="v2ref",
         tile_size=160,
         platform=platform,
+        precision=precision,
     )
     rows = gs.vector_db_select("gcp_v2ref", columns="dx,dy,refined", env=session.env)[
         "values"
@@ -395,6 +405,7 @@ def test_roma_v2ref_recovers_known_shift(session, roma_dir, romav2_dir, platform
         max_sd=cut,
         tile_size=160,
         platform=platform,
+        precision=precision,
         flags="n",
     )
     kept = gs.vector_db_select("gcp_v2ref_cut", columns="sd", env=session.env)[
@@ -424,6 +435,7 @@ def test_roma_v2ref_recovers_known_shift(session, roma_dir, romav2_dir, platform
             max_cycle=limit,
             tile_size=160,
             platform=platform,
+            precision=precision,
             flags="n",
         )
         rows = gs.vector_db_select(points, columns="dx,cycle", env=session.env)

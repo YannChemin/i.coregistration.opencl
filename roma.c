@@ -98,6 +98,23 @@ static cl_mem load_dev(struct roma_model *m, struct pth_file *pf,
     return b;
 }
 
+/* A GEMM weight matrix (operand B of ops_linear): stored as half with
+ * precision=fp16, else as float by load_dev/upload. */
+static cl_mem load_dev_w(struct roma_model *m, struct pth_file *pf,
+                         const char *name, int ndim, const long *shape)
+{
+    float *v = read_host(pf, name, ndim, shape);
+    long n = 1;
+    int d;
+    cl_mem b;
+
+    for (d = 0; d < ndim; d++)
+        n *= shape[d];
+    b = ocl_upload_weight(m->ocl, v, n, name);
+    G_free(v);
+    return b;
+}
+
 /* BatchNorm <prefix>.{weight,bias,running_mean,running_var} of c
  * channels folded into weights w (c x per) and bias b. */
 static void fold(struct pth_file *pf, const char *prefix, int c, long per,
@@ -166,9 +183,12 @@ static void load_block(struct roma_model *m, struct pth_file *pf,
 #define LD(field, suffix, nd, shape)                                           \
     snprintf(name, sizeof(name), "%s.%s", pre, suffix);                        \
     b->field = load_dev(m, pf, name, nd, shape)
+#define LDW(field, suffix, nd, shape)                                          \
+    snprintf(name, sizeof(name), "%s.%s", pre, suffix);                        \
+    b->field = load_dev_w(m, pf, name, nd, shape)
     LD(n1g, "norm1.weight", 1, v1);
     LD(n1b, "norm1.bias", 1, v1);
-    LD(qkv_w, "attn.qkv.weight", 2, sqkv);
+    LDW(qkv_w, "attn.qkv.weight", 2, sqkv);
     if (qkv_bias) {
         LD(qkv_b, "attn.qkv.bias", 1, s3);
     }
@@ -176,9 +196,10 @@ static void load_block(struct roma_model *m, struct pth_file *pf,
         b->qkv_b = NULL;
     LD(n2g, "norm2.weight", 1, v1);
     LD(n2b, "norm2.bias", 1, v1);
-    LD(fc1_w, "mlp.fc1.weight", 2, s1);
+    LDW(fc1_w, "mlp.fc1.weight", 2, s1);
     LD(fc1_b, "mlp.fc1.bias", 1, sb1);
 #undef LD
+#undef LDW
     /* proj and fc2, times the layer scale per output channel. */
     for (j = 0; j < 2; j++) {
         const char *wn = j ? "mlp.fc2" : "attn.proj";
@@ -201,11 +222,11 @@ static void load_block(struct roma_model *m, struct pth_file *pf,
             G_free(g);
         }
         if (j) {
-            b->fc2_w = upload(m, w, (size_t)D * in, "fc2");
+            b->fc2_w = ocl_upload_weight(m->ocl, w, (size_t)D * in, "fc2");
             b->fc2_b = upload(m, bias, D, "fc2");
         }
         else {
-            b->proj_w = upload(m, w, (size_t)D * in, "proj");
+            b->proj_w = ocl_upload_weight(m->ocl, w, (size_t)D * in, "proj");
             b->proj_b = upload(m, bias, D, "proj");
         }
         G_free(w);
@@ -431,7 +452,7 @@ void roma_load(struct roma_model *m, struct ops *ops, struct pth_file *pf,
         load_block(m, pf, pre, ROMA_DEC_DIM, 0, 0, &m->dec[i]);
     }
     m->to_out_w =
-        load_dev(m, pf, "decoder.embedding_decoder.to_out.weight", 2, so);
+        load_dev_w(m, pf, "decoder.embedding_decoder.to_out.weight", 2, so);
     m->to_out_b =
         load_dev(m, pf, "decoder.embedding_decoder.to_out.bias", 1, sob);
     for (s = 0; s < ROMA_SCALES; s++)
@@ -643,9 +664,9 @@ void roma_alloc(struct roma_model *m, int H, int W)
 }
 
 static void run(struct roma_model *m, cl_kernel k, int dims, const size_t *g,
-                const size_t *l, const char *what)
+                const size_t *l, const char *what, double bytes, double flops)
 {
-    ops_run(m->ocl, k, dims, g, l, what);
+    ops_run(m->ocl, k, dims, g, l, what, bytes, flops);
 }
 
 static void copy(struct roma_model *m, cl_mem src, size_t soff, cl_mem dst,
@@ -852,7 +873,9 @@ static void cos_kernel(struct roma_model *m, cl_mem A, cl_mem na, cl_mem B,
     SETARG(m->k_cos, 4, cM);
     SETARG(m->k_cos, 5, T);
     SETARG(m->k_cos, 6, eps);
-    run(m, m->k_cos, 2, g, NULL, "roma_cos_exp");
+    /* S read and written in place, the two norm vectors read. */
+    run(m, m->k_cos, 2, g, NULL, "roma_cos_exp", 8.0 * N * M + 4.0 * (N + M),
+        10.0 * N * M);
 }
 
 static void row_norm(struct roma_model *m, cl_mem X, int rows, cl_mem out)
@@ -864,7 +887,9 @@ static void row_norm(struct roma_model *m, cl_mem X, int rows, cl_mem out)
     SETARG(m->k_norm, 1, cr);
     SETARG(m->k_norm, 2, cc);
     SETARG(m->k_norm, 3, out);
-    run(m, m->k_norm, 1, &g, NULL, "roma_row_norm");
+    /* X read, one norm written per row. */
+    run(m, m->k_norm, 1, &g, NULL, "roma_row_norm", 4.0 * rows * (cc + 1),
+        3.0 * rows * cc);
 }
 
 /* Gaussian process posterior of A's 1/16 features given B's and the
@@ -915,7 +940,9 @@ static void decoder(struct roma_model *m)
     SETARG(m->k_cls, 4, n);
     SETARG(m->k_cls, 5, m->fl[0]);
     SETARG(m->k_cls, 6, m->ce[0]);
-    run(m, m->k_cls, 1, &g, &l, "roma_cls_to_flow");
+    /* The logits read, flow (2) and certainty (1) written per token. */
+    run(m, m->k_cls, 1, &g, &l, "roma_cls_to_flow", 4.0 * (n * ld + 3.0 * n),
+        15.0 * n * C);
 }
 
 /* ConvRefiner of scale index s on an hs x ws grid of a pass of size
@@ -942,14 +969,15 @@ static void refine(struct roma_model *m, int s, int hs, int ws, int Hf, int Wf,
     SETARG(m->k_warp, 4, fl);
     SETARG(m->k_warp, 5, m->d_a);
     SETARG(m->k_warp, 6, coff);
-    run(m, m->k_warp, 2, g2, NULL, "roma_warp_sample");
+    run(m, m->k_warp, 2, g2, NULL, "roma_warp_sample", 8.0 * n * cC + 8.0 * n,
+        8.0 * n * cC);
     SETARG(m->k_disp, 0, fl);
     SETARG(m->k_disp, 1, cH);
     SETARG(m->k_disp, 2, cW);
     SETARG(m->k_disp, 3, fac);
     SETARG(m->k_disp, 4, fac);
     SETARG(m->k_disp, 5, m->d_c);
-    run(m, m->k_disp, 1, &g1, NULL, "roma_disp");
+    run(m, m->k_disp, 1, &g1, NULL, "roma_disp", 16.0 * n, 10.0 * n);
     ops_conv1x1(o, m->d_c, 0, 2, (int)n, r->emb_w, r->emb_b, r->emb, m->d_a,
                 (long)2 * r->feat * n, ACT_NONE, 0);
     if (r->radius) {
@@ -965,7 +993,16 @@ static void refine(struct roma_model *m, int s, int hs, int ws, int Hf, int Wf,
         SETARG(m->k_corr, 6, fl);
         SETARG(m->k_corr, 7, m->d_a);
         SETARG(m->k_corr, 8, coff);
-        run(m, m->k_corr, 1, &gc, &lc, "roma_local_corr");
+        /* Algorithmic traffic: the (2r + 2)^2 whole cells around each
+         * warp are read per position; the cache keeps most of the f2
+         * re-reads out of DRAM. */
+        {
+            const int ps = 2 * cr + 2, side = 2 * cr + 1;
+
+            run(m, m->k_corr, 1, &gc, &lc, "roma_local_corr",
+                4.0 * n * (cC * (1.0 + ps * ps) + side * side),
+                2.0 * n * cC * ps * ps + 6.0 * n * side * side);
+        }
     }
     for (b = 0; b <= ROMA_HIDDEN; b++) {
         size_t gd[3] = {(size_t)(ws + 15) / 16 * 16,
@@ -978,7 +1015,10 @@ static void refine(struct roma_model *m, int s, int hs, int ws, int Hf, int Wf,
         SETARG(m->k_dw, 3, r->dw_w[b]);
         SETARG(m->k_dw, 4, r->dw_b[b]);
         SETARG(m->k_dw, 5, m->d_b);
-        run(m, m->k_dw, 3, gd, ld, "roma_dwconv5");
+        /* The local-memory tiling reads the input once and writes the
+         * output once; weights and bias are 26 * cin floats. */
+        run(m, m->k_dw, 3, gd, ld, "roma_dwconv5",
+            4.0 * (2.0 * n * r->cin + 26.0 * r->cin), 50.0 * n * r->cin);
         ops_conv1x1(o, m->d_b, 0, r->cin, (int)n, r->pw_w[b], r->pw_b[b],
                     r->cin, m->d_a, 0, ACT_NONE, 0);
     }
@@ -991,7 +1031,8 @@ static void refine(struct roma_model *m, int s, int hs, int ws, int Hf, int Wf,
     SETARG(m->k_update, 4, scale);
     SETARG(m->k_update, 5, cWf);
     SETARG(m->k_update, 6, cHf);
-    run(m, m->k_update, 1, &g1, NULL, "roma_update");
+    /* flow (2) and cert (1) read and written, d (3) read. */
+    run(m, m->k_update, 1, &g1, NULL, "roma_update", 36.0 * n, 7.0 * n);
 }
 
 /* RoMa v2's VGG19-BN (three blocks) on m->img (3 x H x W, normalized)
@@ -1052,14 +1093,15 @@ static void refine2(struct roma_model *m, int j, int hs, int ws, int Hp, int Wp,
     SETARG(m->k_warp, 4, fl);
     SETARG(m->k_warp, 5, m->d_a);
     SETARG(m->k_warp, 6, coff);
-    run(m, m->k_warp, 2, g2, NULL, "roma_warp_sample");
+    run(m, m->k_warp, 2, g2, NULL, "roma_warp_sample", 8.0 * n * cC + 8.0 * n,
+        8.0 * n * cC);
     SETARG(m->k_disp, 0, fl);
     SETARG(m->k_disp, 1, cH);
     SETARG(m->k_disp, 2, cW);
     SETARG(m->k_disp, 3, fx);
     SETARG(m->k_disp, 4, fy);
     SETARG(m->k_disp, 5, m->d_c);
-    run(m, m->k_disp, 1, &g1, NULL, "roma_disp");
+    run(m, m->k_disp, 1, &g1, NULL, "roma_disp", 16.0 * n, 10.0 * n);
     ops_conv1x1(o, m->d_c, 0, 2, (int)n, r->emb_w, r->emb_b, r->emb, m->d_a,
                 (long)2 * r->feat * n, ACT_NONE, 0);
     if (r->radius) {
@@ -1075,7 +1117,16 @@ static void refine2(struct roma_model *m, int j, int hs, int ws, int Hp, int Wp,
         SETARG(m->k_corr, 6, fl);
         SETARG(m->k_corr, 7, m->d_a);
         SETARG(m->k_corr, 8, coff);
-        run(m, m->k_corr, 1, &gc, &lc, "roma_local_corr");
+        /* Algorithmic traffic: the (2r + 2)^2 whole cells around each
+         * warp are read per position; the cache keeps most of the f2
+         * re-reads out of DRAM. */
+        {
+            const int ps = 2 * cr + 2, side = 2 * cr + 1;
+
+            run(m, m->k_corr, 1, &gc, &lc, "roma_local_corr",
+                4.0 * n * (cC * (1.0 + ps * ps) + side * side),
+                2.0 * n * cC * ps * ps + 6.0 * n * side * side);
+        }
     }
     for (b = 0; b <= ROMA_HIDDEN; b++) {
         size_t gd[3] = {(size_t)(ws + 15) / 16 * 16,
@@ -1088,7 +1139,10 @@ static void refine2(struct roma_model *m, int j, int hs, int ws, int Hp, int Wp,
         SETARG(m->k_dw, 3, r->dw_w[b]);
         SETARG(m->k_dw, 4, r->dw_b[b]);
         SETARG(m->k_dw, 5, m->d_b);
-        run(m, m->k_dw, 3, gd, ld, "roma_dwconv5");
+        /* The local-memory tiling reads the input once and writes the
+         * output once; weights and bias are 26 * cin floats. */
+        run(m, m->k_dw, 3, gd, ld, "roma_dwconv5",
+            4.0 * (2.0 * n * r->cin + 26.0 * r->cin), 50.0 * n * r->cin);
         ops_conv1x1(o, m->d_b, 0, r->cin, (int)n, r->pw_w[b], r->pw_b[b],
                     r->cin, m->d_a, 0, ACT_NONE, 0);
     }
@@ -1100,7 +1154,8 @@ static void refine2(struct roma_model *m, int j, int hs, int ws, int Hp, int Wp,
     SETARG(m->k_update2, 3, cn);
     SETARG(m->k_update2, 4, cWg);
     SETARG(m->k_update2, 5, cHg);
-    run(m, m->k_update2, 1, &g1, NULL, "roma2_update");
+    /* flow (2) and conf (4) read and written, d (6) read. */
+    run(m, m->k_update2, 1, &g1, NULL, "roma2_update", 72.0 * n, 60.0 * n);
 }
 
 /* Pillow's antialiased bicubic resampling (a = -0.5, support 2 scaled

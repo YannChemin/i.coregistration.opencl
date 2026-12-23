@@ -107,9 +107,10 @@ state, how to build, test and run, and what is still to be decided.
   column `cycle`. Basemaps max_cycle=0.05-0.1 m: loop closure p90 0.160 ->
   0.120-0.131 m with more coverage than max_sd=. Option, not default.
   Swapped-role runs showed the AVIRIS 3-4 m east offset is in the data.
-  The Tucson report now reads `~/RSDATA/cropped_tucson_coreg.zarr` (the
-  cube translated by -3.745 m east, +1.220 m north to ESRI; report
-  backup in its `backup/pre_romacoreg_2026-10-15`).
+  `~/RSDATA/cropped_tucson_coreg.zarr` is the cube translated by
+  -3.745 m east, +1.220 m north to ESRI (geotransform only). The Tucson
+  report was rerun on it, then rolled back at the user's request: it
+  still reads `cropped_tucson.zarr` and keeps its old values.
 
 ## Next step
 

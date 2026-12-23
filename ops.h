@@ -20,9 +20,11 @@
  * (tokens, channels) for sequences. */
 struct ops {
     struct ocl_backend *ocl;
-    cl_kernel gemm, gemm_big, conv5x5, conv2d, chan_stats, chan_affine, prelu,
-        act_map, layernorm, softmax_rows, attention, rope, resize_bilinear,
-        grid_sample, unfold, avgpool2, pool2d, transpose2d, axpby;
+    cl_kernel gemm, gemm_big, gemm_cpu_t, gemm_cpu_n, gemm_h, gemm_big_h,
+        gemm_cpu_t_h, gemm_cpu_n_h, conv5x5, conv2d, chan_stats, chan_affine,
+        prelu, act_map, layernorm, softmax_rows, attention, rope,
+        resize_bilinear, grid_sample, unfold, avgpool2, pool2d, transpose2d,
+        axpby;
     /* Work buffer of the im2col convolutions, grown on demand up to
      * im2col_bytes (256 MiB by default) per block of output positions. */
     cl_mem scratch;
@@ -45,10 +47,12 @@ void ops_init(struct ops *o, struct ocl_backend *ocl);
 void ops_free(struct ops *o);
 
 /* Enqueue kernel k (fatal on error). With I_COREGISTRATION_OPENCL_PROFILE
- * set, every launch is timed under the name what, and ops_report()
- * prints the totals. */
+ * set, every launch is timed under the name what (wall clock around
+ * clFinish: the event timestamps are wrong on rusticl iris), with the
+ * bytes it moves and the flops it does, and ops_report() prints the
+ * totals with GB/s and GFLOP/s. */
 void ops_run(struct ocl_backend *ocl, cl_kernel k, int dims, const size_t *g,
-             const size_t *l, const char *what);
+             const size_t *l, const char *what, double bytes, double flops);
 void ops_report(void);
 
 /* Batched C = act(alpha * A * op(B) + bias) + R over nb = nb0 * nb1
